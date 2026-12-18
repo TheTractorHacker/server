@@ -35,6 +35,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
     DB_TABLE_MEDIA_PROGRESS,
+    DB_TABLE_PLAY_EVENTS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
@@ -352,6 +353,26 @@ class MusicDatabaseSetupMixin:
                 [image] json,
                 [artists] json
             );"""
+        )
+        # permanent, dated per-play log with the seconds listened (Foley patch)
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAY_EVENTS}(
+                [id] INTEGER PRIMARY KEY AUTOINCREMENT,
+                [userid] TEXT NOT NULL,
+                [item_id] TEXT NOT NULL,
+                [provider] TEXT NOT NULL,
+                [media_type] TEXT NOT NULL,
+                [name] TEXT NOT NULL,
+                [image] json,
+                [artists] json,
+                [timestamp] INTEGER NOT NULL,
+                [seconds_played] INTEGER,
+                [fully_played] BOOLEAN,
+                UNIQUE(userid, item_id, provider, media_type, timestamp));"""
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAY_EVENTS}_user_ts_idx "
+            f"on {DB_TABLE_PLAY_EVENTS}(userid,timestamp);"
         )
         await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_FAVORITES}(

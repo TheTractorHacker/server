@@ -11,7 +11,7 @@ from dataclasses import replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
-from music_assistant_models.auth import Scope
+from music_assistant_models.auth import Scope, UserRole
 from music_assistant_models.background_task import BackgroundTask, TaskMetadata, TaskSchedule
 from music_assistant_models.config_entries import (
     ConfigActionResult,
@@ -73,6 +73,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_MEDIA_PROGRESS,
+    DB_TABLE_PLAY_EVENTS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
@@ -2152,6 +2153,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         playback_speed: float | None = None,
         provider_instance_id: str | None = None,
         progress_timestamp: int | None = None,
+        played_at: int | None = None,
     ) -> None:
         """
         Mark item as played in playlog.
@@ -2174,8 +2176,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param progress_timestamp: When the progress was made (epoch seconds), as the reporting
             provider recorded it. Defaults to now; a time in the future counts as now. A report
             older than the stored progress of a user leaves that user's progress alone.
+        :param played_at: Epoch seconds the play happened (backfill/import). When set, only the
+            permanent play_events log is written; progress, history and counters are untouched.
         """
-        timestamp = min(progress_timestamp or float("inf"), utc_timestamp())
+        backfill = played_at is not None
+        timestamp = (
+            int(played_at)
+            if played_at is not None
+            else min(progress_timestamp or float("inf"), utc_timestamp())
+        )
         # we deliberately skip one-off items: sound effects and live inputs whoever owns
         # them, and everything the builtin provider plays (except playlists) is a one-off url
         if media_item.media_type in (MediaType.SOUND_EFFECT, MediaType.AUDIO_SOURCE):
@@ -2213,6 +2222,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             if isinstance(media_item, PodcastEpisode)
             else None,
         }
+        if backfill:
+            userid = self._history_user(userid)  # only your own history unless admin/service
         # try to figure out the user that triggered the action
         user: User | None = None
         if userid:
@@ -2228,8 +2239,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # based on configured provider filter we can try to find a user
             user = provider_user
 
+        if backfill and user is None:
+            raise InvalidDataError("Backfilled plays need a known user")
         play_history_written = False
         user_ids = await self._get_playlog_user_ids(user) if not is_playing else []
+        # permanent dated play log (Foley patch), written for every reported play
+        if not is_playing and (backfill or (fully_played and not provider_instance_id)):
+            for user_id in user_ids:
+                await self._record_play_event({**params, "userid": user_id})
+            if backfill:
+                await self.database.commit()
+                return
         # update generic playlog table (when not playing)
         if not is_playing:
             # Leaving the speed out keeps whatever is already stored for this item/user
@@ -4524,6 +4544,124 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             progress,
         )
         return True
+
+    async def _record_play_event(self, entry: dict[str, Any]) -> None:
+        """Append a dated row to the permanent play_events log (duplicates are ignored)."""
+        await self.database.execute_write(
+            f"INSERT OR IGNORE INTO {DB_TABLE_PLAY_EVENTS}"
+            "(userid,item_id,provider,media_type,name,image,artists,timestamp,"
+            "seconds_played,fully_played) VALUES "
+            "(:userid,:item_id,:provider,:media_type,:name,:image,:artists,:timestamp,"
+            ":seconds_played,:fully_played)",
+            {
+                "userid": entry["userid"],
+                "item_id": entry["item_id"],
+                "provider": entry["provider"],
+                "media_type": entry["media_type"],
+                "name": entry["name"],
+                "image": entry.get("image"),
+                "artists": entry.get("artists"),
+                "timestamp": int(entry["timestamp"]),
+                "seconds_played": entry.get("seconds_played"),
+                "fully_played": entry.get("fully_played"),
+            },
+        )
+
+    def _history_user(self, userid: str | None) -> str | None:
+        """Resolve whose history a call may touch: your own, or anyone's for an admin/service user."""
+        cur = get_current_user()
+        if cur is None:
+            return userid  # internal (server side) call
+        if not userid or userid == cur.user_id:
+            return cur.user_id
+        if cur.role not in (UserRole.ADMIN, UserRole.SERVICE):
+            raise InsufficientPermissions("You can only access your own play history")
+        return userid
+
+    @api_command("music/play_history", required_scope=Scope.LIBRARY_READ)
+    async def play_history(  # noqa: PLR0913
+        self,
+        userid: str | None = None,
+        after: int | None = None,
+        before: int | None = None,
+        media_type: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """
+        Return the dated per-play history of a user, newest first.
+
+        :param userid: User to read (defaults to the current user).
+        :param after: Only plays at or after this epoch-seconds timestamp.
+        :param before: Only plays before this epoch-seconds timestamp.
+        :param media_type: Only this media type (e.g. track).
+        :param limit: Max rows (0 = all).
+        :param offset: Rows to skip.
+        """
+        userid = self._history_user(userid)
+        if not userid:
+            return []
+        limit = min(limit or 1000, 1000)
+        where, params = ["userid = :userid"], {"userid": userid}
+        if after is not None:
+            where.append("timestamp >= :after")
+            params["after"] = int(after)
+        if before is not None:
+            where.append("timestamp < :before")
+            params["before"] = int(before)
+        if media_type:
+            where.append("media_type = :media_type")
+            params["media_type"] = media_type
+        rows = await self.database.get_rows_from_query(
+            f"SELECT * FROM {DB_TABLE_PLAY_EVENTS} WHERE {' AND '.join(where)} "
+            "ORDER BY timestamp DESC",
+            params,
+            limit=limit,
+            offset=offset,
+        )
+        out = []
+        for row in rows:
+            item = dict(row)
+            for key in ("image", "artists"):
+                if item.get(key):
+                    item[key] = json_loads(item[key])
+            out.append(item)
+        return out
+
+    @api_command("music/import_play_events", required_scope=Scope.LIBRARY_WRITE)
+    async def import_play_events(
+        self, events: list[dict[str, Any]], userid: str | None = None
+    ) -> dict[str, int]:
+        """
+        Backfill dated plays (e.g. a YouTube Takeout). Safe to re-run: duplicates are ignored.
+
+        :param events: List of {"uri": str, "played_at": epoch seconds, "seconds_played"?: int}.
+        :param userid: User the plays belong to (defaults to the current user).
+        """
+        userid = self._history_user(userid)
+        if not userid or await self.mass.webserver.auth.get_user(userid) is None:
+            raise InvalidDataError("Unknown user for play import")
+        if len(events) > 5000:
+            raise InvalidDataError("Import at most 5000 events per call")
+        now = int(utc_timestamp())
+        done = skipped = 0
+        for ev in events:
+            try:
+                if not 0 < int(ev["played_at"]) <= now + 86400:
+                    raise InvalidDataError("played_at out of range")
+                item = await self.get_item_by_uri(ev["uri"])
+                await self.mark_item_played(
+                    item,
+                    fully_played=True,
+                    seconds_played=ev.get("seconds_played"),
+                    userid=userid,
+                    played_at=int(ev["played_at"]),
+                )
+                done += 1
+            except Exception as err:  # noqa: BLE001
+                self.logger.warning("import_play_events skipped %s: %s", str(ev.get("uri"))[:120], err)
+                skipped += 1
+        return {"imported": done, "skipped": skipped}
 
     async def _get_playlog_user_ids(self, user: User | None) -> list[str]:
         """Return users whose playlog rows are updated by this report."""
